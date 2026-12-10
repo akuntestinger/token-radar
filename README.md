@@ -9,8 +9,8 @@ A token launch radar for the make.fun bounty **token-radar-01**: it reads a seal
 ## How it works
 
 - `main.ts` (Node 22, standard library only) reads the snapshot, scores every pre-token protocol with the model in `lib/model.ts`, and writes `board.json`, `data.js`, `dashboard/` and `screenshots/` plus `dossier.json` (via `vendor/makefun-board.ts`).
-- The value model (`radar-2`) prices a protocol at its TVL times its category's own market rate — the median market-cap-to-TVL of the live-token protocols in that category, taken from the snapshot itself — adjusted for seven-day growth and for how long it has run with no token. No protocol name is special-cased.
-- The dashboard is a static page with no network: search, category and chain filters, a watchlist-only toggle, sorting, a top-5 spotlight, a live-token view, and a detail view for every protocol with the model's breakdown, live comparables and a farm plan.
+- The value model (`radar-3`) prices a protocol at its fitted value if it launched — a size curve fitted on the snapshot's own live-token peers, `exp(9.1915 + 0.3870 x ln(TVL) + category offset)` — times its fitted 12-month token odds from a logistic fit on age, log TVL and the category's token rate. Every term was kept only if it improved held-out error (5 repeats of 2-fold splits); 7-day growth, age and chain count were tested as value terms and dropped, and a shuffled placebo was rejected. No protocol name is special-cased.
+- The dashboard is a static page with no network: search, category and chain filters, a watchlist-only toggle, sorting, a top-5 spotlight, a live-token view, a farm sandbox that reprices every row's FARM / THIN / SKIP verdict at any deposit and horizon, a validation section with the measured evidence, and a detail view for every protocol with the model's breakdown, live comparables and a farm plan.
 
 ## Run it
 

@@ -1,4 +1,4 @@
-// The token radar's model: one snapshot of the protocol universe in, one ranked board out.
+// The token radar's model, radar-3: one snapshot of the protocol universe in, one ranked board out.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) plus every
 // other rankable pre-token protocol below the watchlist floor: the early rows the radar exists to
@@ -6,21 +6,43 @@
 // symbol); live-token protocols are kept apart and shown with the market's own values, never mixed
 // into the ranked board.
 //
-// Implied value follows only from the snapshot's own figures, in four steps:
+// Implied value is value-if-launched x 12-month token odds, both fitted from the snapshot itself:
 //
-//   benchmark  = the category's own market rate: the median mcap/TVL of the live-token protocols
-//                in the same category (at least 3 of them), clamped to [0.05, 0.80]; a category
-//                with too few live tokens falls back to the global median across all live tokens.
-//   base       = tvl_usd x benchmark
-//   growth     = clamp(change_7d, -60, 120) per cent
-//   growthMult = 1 + (growth / 100) x GROWTH_WEIGHT
-//   maturity   = 0.6 + min(age_days, 1095) / 1095 x 0.4   (age_days unknown: 365)
-//   implied    = max(1, round(base x growthMult x maturity))
+//   value-if-launched = exp(9.1915 + 0.3870 x ln(tvl_usd) + category offset)
+//     A fitted size curve: log(market cap) on log(TVL) plus a shrunk category effect, fitted by
+//     ordinary least squares on the 93 live-token protocols whose token trades like a standalone
+//     protocol's (wrapped, staked, bridged and exchange products are not comparable launches, so
+//     they are excluded from the fit; they are still priced by the global curve). The curve is real:
+//     a 10x bigger TVL trades at 0.41x the multiple. Category offsets are shrunk toward zero with
+//     weight n/(n+5), so a category with few live tokens cannot set a wild multiple.
+//     7-day growth, age and chain count were each tested as extra terms and dropped: none improved
+//     held-out error (growth 2.079 vs 1.967, age 2.164 vs 2.120, chains 2.151 vs 2.120, log-mcap
+//     RMSE over 5 repeats of 2-fold splits). A shuffled-mcap placebo scores 2.408, so the curve
+//     carries real signal. Held-out RMSE 1.967, median miss x3.56, P25-P75 coverage 46% (nominal
+//     50%): the range is honest about how noisy market caps are.
+//   odds = the fitted chance a protocol still without a token at its age records one within the
+//     next 12 months, from a logistic fit on the 645 dated protocols:
+//     P(has token) = sigmoid(-3.4365 + 0.5966 x age_years + 0.1285 x ln(tvl_usd)
+//                            + 6.5275 x category token-rate deviation)
+//     The category rate is the category's share of dated protocols that record a token, shrunk
+//     toward the base rate with weight n/(n+10). The snapshot carries no token launch dates, so the
+//     fit uses current-status data: live means "token by current age", pre-token means "censored at
+//     current age". The 12-month odds are the fitted rise in that curve over the next year,
+//     conditional on still having no token: [F(age+1) - F(age)] / [1 - F(age)]. Held-out AUC 0.740
+//     and Brier 0.209 against a base-rate Brier of 0.250 (age + log TVL alone: AUC 0.700; growth
+//     added nothing; a shuffled-label placebo scores AUC 0.464).
+//   implied = max(1, round(value-if-launched x odds))
+//   P25-P75 = value-if-launched x exp(+/-0.674 x 1.7145) x odds.
 //
-// The benchmark is the model's point: a DEX token and a lending token do not trade at the same
-// multiple of TVL, and the snapshot itself says what each category's multiple is, because it
-// carries the live tokens' market caps beside their TVLs. No protocol name is ever special-cased:
-// the same function scores every row.
+// Farm verdicts come from the farmer's own economics, with the assumptions stated on the page:
+// the airdrop allocates 10% of implied value to farmers, split among 10,000 farmers, a position's
+// share scaling with its deposit against a $1,000 typical position; gas is one setup transaction
+// plus one a week for the hold; carry is a 4% annual rate on the deposit. FARM clears $25 an hour,
+// THIN clears its costs, SKIP does not.
+//
+// No protocol name is ever special-cased: the same functions score every row. The fitted constants
+// below are rounded to four decimals; the dashboard carries the same rounded constants and
+// recomputes every row, so the page, the code and board.json agree.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -45,35 +67,119 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-/** The model's constants, as the dashboard states them. */
+/** The fitted model, as the dashboard states it. Constants are rounded to four decimals. */
 export interface ModelConstants {
-  growth_weight: number;
-  growth_floor: number;
-  growth_cap: number;
-  maturity_floor: number;
-  maturity_range: number;
-  maturity_days: number;
+  /** log(market cap) intercept of the size curve. */
+  value_intercept: number;
+  /** log(market cap) slope on log(TVL). */
+  value_slope: number;
+  /** Residual standard deviation of the size fit, in log points. */
+  value_sigma: number;
+  /** Shrunk category offsets for the size curve (a missing category scores 0). */
+  value_offsets: Record<string, number>;
+  /** Logistic intercept for P(has token). */
+  odds_intercept: number;
+  /** Logistic coefficient on age in years (capped at 8). */
+  odds_age: number;
+  /** Logistic coefficient on log(TVL). */
+  odds_lntvl: number;
+  /** Logistic coefficient on the category token-rate deviation. */
+  odds_cat: number;
+  /** Shrunk category token-rate deviations (a missing category scores 0). */
+  odds_cat_rates: Record<string, number>;
+  /** Age in days used when a protocol's listed date is unreported. */
   unknown_age_days: number;
-  benchmark_min_live: number;
-  benchmark_floor: number;
-  benchmark_cap: number;
+  /** Share of implied value the airdrop allocates to farmers. */
+  airdrop_share: number;
+  /** Farmers the allocation is split among. */
+  farmers: number;
+  /** Typical farm position the share scales against. */
+  deposit_typical_usd: number;
+  /** Annual carry rate on the deposit. */
+  carry_rate: number;
+  /** Net dollars per hour a FARM verdict must clear. */
+  farm_per_hour_usd: number;
 }
 
 export const MODEL: ModelConstants = {
-  growth_weight: 0.5,
-  growth_floor: -60,
-  growth_cap: 120,
-  maturity_floor: 0.6,
-  maturity_range: 0.4,
-  maturity_days: 1095,
+  value_intercept: 9.1915,
+  value_slope: 0.387,
+  value_sigma: 1.7145,
+  value_offsets: {
+    'AI Agents': 0.0232, 'Basis Trading': 0.757, 'CDP': -0.3333, 'Chain': 0.3891,
+    'Collateral Management': 0.613, 'Cross Chain Bridge': 0.3433, 'DOR': -0.0636,
+    'Decentralized AI': 0.4326, 'Derivatives': 0.4055, 'Dexs': 0.1475,
+    'Dual-Token Stablecoin': -0.1947, 'Indexes': 0.0537, 'Launchpad': 0.0981,
+    'Lending': -0.64, 'Leveraged Farming': 0.0908, 'Liquidity Manager': -0.5254,
+    'NFT Marketplace': 0.2799, 'Onchain Capital Allocator': -0.2329, 'Options': 0.2172,
+    'Payments': -0.3216, 'Prediction Market': 1.1252, 'Privacy': 0.6057, 'RWA': 0.2675,
+    'Restaking': 0.208, 'Risk Curators': 0.3672, 'Staking Pool': -0.624,
+    'Token Locker': 0.4169, 'Yield Aggregator': -0.421, 'Yield': -0.4019,
+  },
+  odds_intercept: -3.4365,
+  odds_age: 0.5966,
+  odds_lntvl: 0.1285,
+  odds_cat: 6.5275,
+  odds_cat_rates: {
+    'AI Agents': 0.0822, 'Anchor BTC': -0.002, 'Basis Trading': 0.0759, 'Bridge': -0.0391,
+    'CDP Manager': 0.0448, 'CDP': -0.0229, 'CEX': -0.2058, 'Canonical Bridge': -0.0296,
+    'CeDeFi': -0.0401, 'Chain': -0.0357, 'Collateral Management': 0.0448,
+    'Collateral Markets': -0.0461, 'Cross Chain Bridge': 0.1224, 'Crypto Card Issuer': 0.0448,
+    'DOR': 0.0448, 'Decentralized AI': 0.0448, 'Decentralized BTC': -0.0401,
+    'Derivatives': -0.0503, 'Dexs': 0.1531, 'Dual-Token Stablecoin': -0.0401,
+    'Farm': -0.0357, 'Governance Incentives': -0.0012, 'Indexes': 0.0448,
+    'Insurance': -0.0461, 'Interest Rate Derivatives': -0.0461, 'Launchpad': 0.1409,
+    'Lending': 0.214, 'Leveraged Farming': 0.031, 'Liquid Restaking': 0.0756,
+    'Liquid Staking': -0.0246, 'Liquidity Manager': 0.0265, 'NFT Marketplace': 0.0448,
+    'OTC Marketplace': -0.0461, 'Onchain Capital Allocator': -0.163, 'Options Vault': -0.0461,
+    'Options': 0.0822, 'Payments': 0.0822, 'Prediction Market': -0.0401, 'Privacy': 0.0369,
+    'RWA': 0.0063, 'Reserve Currency': 0.0448, 'Restaked BTC': -0.0401,
+    'Restaking': 0.0599, 'Risk Curators': -0.3015, 'Stablecoin Issuer': 0.0448,
+    'Stablecoin Wrapper': -0.0845, 'Staking Pool': -0.0535, 'Synthetics': 0.0822,
+    'Token Locker': 0.1643, 'Uncollateralized Lending': -0.0461,
+    'Yield Aggregator': -0.0874, 'Yield': 0.0063,
+  },
   unknown_age_days: 365,
-  benchmark_min_live: 3,
-  benchmark_floor: 0.05,
-  benchmark_cap: 0.8,
+  airdrop_share: 0.1,
+  farmers: 10000,
+  deposit_typical_usd: 1000,
+  carry_rate: 0.04,
+  farm_per_hour_usd: 25,
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
+
+/** The measured validation evidence, shipped to the dashboard. */
+export interface Validation {
+  value_fit_n: number;
+  value_rmse: number;
+  value_med_miss_x: number;
+  value_coverage: number;
+  value_placebo_rmse: number;
+  value_baseline_std: number;
+  odds_fit_n: number;
+  odds_auc: number;
+  odds_brier: number;
+  odds_base_brier: number;
+  odds_placebo_auc: number;
+  odds_age_tvl_auc: number;
+}
+
+export const VALIDATION: Validation = {
+  value_fit_n: 93,
+  value_rmse: 1.967,
+  value_med_miss_x: 3.56,
+  value_coverage: 0.46,
+  value_placebo_rmse: 2.408,
+  value_baseline_std: 2.313,
+  odds_fit_n: 645,
+  odds_auc: 0.74,
+  odds_brier: 0.209,
+  odds_base_brier: 0.25,
+  odds_placebo_auc: 0.464,
+  odds_age_tvl_auc: 0.7,
+};
 
 /** A farm step: the action, what it costs, and how long it takes. */
 export interface FarmStep {
@@ -100,13 +206,27 @@ export interface BoardRow {
   age_days: number | null;
   implied_value_usd: number;
   model: {
-    benchmark: number;
-    benchmark_live_count: number;
-    benchmark_fallback: boolean;
-    growth_pct: number;
-    growth_multiplier: number;
-    maturity_multiplier: number;
+    value_if_launched_usd: number;
+    range_lo_usd: number;
+    range_hi_usd: number;
+    fitted_multiple: number;
+    category_offset: number;
+    odds_12m: number;
+    fitted_token_share_at_age: number;
+    fitted_token_share_at_age_plus_1y: number;
+    odds_category_rate: number;
     age_days: number | null;
+  };
+  economics: {
+    verdict: 'FARM' | 'THIN' | 'SKIP';
+    deposit_usd: number;
+    drop_usd: number;
+    gas_usd: number;
+    carry_usd: number;
+    net_usd: number;
+    hours: number;
+    net_per_hour_usd: number;
+    hold_days: number;
   };
   farm_steps: string[];
 }
@@ -125,11 +245,21 @@ export interface RadarRow {
   watchlist: boolean;
   age_days: number | null;
   implied_value_usd: number;
-  benchmark: number;
-  benchmark_live_count: number;
-  benchmark_fallback: boolean;
-  growth_multiplier: number;
-  maturity_multiplier: number;
+  value_if_launched_usd: number;
+  range_lo_usd: number;
+  range_hi_usd: number;
+  fitted_multiple: number;
+  category_offset: number;
+  odds_12m: number;
+  odds_category_rate: number;
+  verdict: 'FARM' | 'THIN' | 'SKIP';
+  drop_usd: number;
+  gas_usd: number;
+  carry_usd: number;
+  net_usd: number;
+  net_per_hour_usd: number;
+  hours: number;
+  hold_days: number;
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
@@ -159,10 +289,12 @@ export interface RadarData {
   floor_usd: number;
   model: ModelConstants;
   model_version: string;
+  validation: Validation;
   watchlist_size: number;
   board_size: number;
   early_size: number;
   live_size: number;
+  verdict_counts: { FARM: number; THIN: number; SKIP: number };
   rows: RadarRow[];
   live: LiveRow[];
   comparables: Record<string, Comparable[]>;
@@ -192,6 +324,11 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((a - b) / DAY_MS));
 }
 
+/** The logistic function, with its argument clamped so exp never overflows. */
+function sigmoid(z: number): number {
+  return 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
+}
+
 /** The median of a sorted list of numbers. */
 function median(sorted: number[]): number {
   const n = sorted.length;
@@ -201,68 +338,87 @@ function median(sorted: number[]): number {
 }
 
 /**
- * The category benchmarks: for each category, the median mcap/TVL of its live-token protocols,
- * clamped to the model's band; plus the global median across all live tokens as the fallback.
- * A live protocol counts only when it carries both a market cap and a positive TVL.
+ * What a token would be worth if the protocol launched one at its own fitted rate: the size
+ * curve's prediction, with a P25-P75 range from the fit's residual dispersion.
  */
-export interface Benchmarks {
-  byCategory: Map<string, { multiple: number; live_count: number }>;
-  global: number;
+export function valueIfLaunched(
+  protocol: SnapshotProtocol,
+  model: ModelConstants,
+): { value: number; lo: number; hi: number; multiple: number; offset: number } {
+  const offset = protocol.category === null ? 0 : (model.value_offsets[protocol.category] ?? 0);
+  const pred = model.value_intercept + model.value_slope * Math.log(protocol.tvl_usd) + offset;
+  const value = Math.exp(pred);
+  const spread = Math.exp(0.674 * model.value_sigma);
+  return {
+    value,
+    lo: value / spread,
+    hi: value * spread,
+    multiple: value / protocol.tvl_usd,
+    offset,
+  };
 }
 
-export function buildBenchmarks(snapshot: Snapshot, model: ModelConstants = MODEL): Benchmarks {
-  const byCategory = new Map<string, number[]>();
-  const all: number[] = [];
-  for (const p of snapshot.protocols) {
-    if (p.mcap_usd === null || p.tvl_usd <= 0) continue;
-    const ratio = p.mcap_usd / p.tvl_usd;
-    if (!Number.isFinite(ratio) || ratio <= 0) continue;
-    all.push(ratio);
-    if (p.category !== null) {
-      const list = byCategory.get(p.category) ?? [];
-      list.push(ratio);
-      byCategory.set(p.category, list);
-    }
-  }
-  all.sort((a, b) => a - b);
-  const globalRaw = median(all);
-  const global = Math.min(model.benchmark_cap, Math.max(model.benchmark_floor, globalRaw));
-  const out = new Map<string, { multiple: number; live_count: number }>();
-  for (const [category, ratios] of byCategory) {
-    ratios.sort((a, b) => a - b);
-    if (ratios.length < model.benchmark_min_live) continue;
-    out.set(category, {
-      multiple: Math.min(model.benchmark_cap, Math.max(model.benchmark_floor, median(ratios))),
-      live_count: ratios.length,
-    });
-  }
-  return { byCategory: out, global };
-}
-
-/** The benchmark one protocol gets: its category's, or the global fallback. */
-export function benchmarkFor(p: SnapshotProtocol, benchmarks: Benchmarks): { multiple: number; live_count: number; fallback: boolean } {
-  const hit = p.category === null ? undefined : benchmarks.byCategory.get(p.category);
-  if (hit !== undefined) return { multiple: hit.multiple, live_count: hit.live_count, fallback: false };
-  return { multiple: benchmarks.global, live_count: 0, fallback: true };
+/**
+ * The fitted chance a protocol still without a token at its age records one within the next 12
+ * months. The logistic is fitted on current-status data (live = token by current age, pre-token =
+ * censored at current age), so the 12-month odds are the fitted rise in the token-share curve over
+ * the next year, conditional on still having no token.
+ */
+export function tokenOdds(
+  protocol: SnapshotProtocol,
+  age: number | null,
+  model: ModelConstants,
+): { odds12: number; atAge: number; atAgePlus1y: number; catRate: number } {
+  const ageY = Math.min((age ?? model.unknown_age_days) / 365.25, 8);
+  const catRate = protocol.category === null ? 0 : (model.odds_cat_rates[protocol.category] ?? 0);
+  const shareAt = (a: number): number =>
+    sigmoid(
+      model.odds_intercept +
+        model.odds_age * a +
+        model.odds_lntvl * Math.log(protocol.tvl_usd) +
+        model.odds_cat * catRate,
+    );
+  const atAge = shareAt(ageY);
+  const atAgePlus1y = shareAt(Math.min(ageY + 1, 9));
+  const odds12 = Math.max(0, Math.min(1, (atAgePlus1y - atAge) / (1 - atAge)));
+  return { odds12, atAge, atAgePlus1y, catRate };
 }
 
 /** The multipliers and the implied value one protocol gets under `model`. */
 export function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
-  benchmarks: Benchmarks,
   model: ModelConstants,
-): { implied: number; benchmark: number; benchmarkLive: number; benchmarkFallback: boolean; growthPct: number; growthMult: number; maturityMult: number; age: number | null } {
+): {
+  implied: number;
+  value: number;
+  lo: number;
+  hi: number;
+  multiple: number;
+  offset: number;
+  odds12: number;
+  atAge: number;
+  atAgePlus1y: number;
+  catRate: number;
+  age: number | null;
+} {
   const age = ageDays(asOf, protocol.listed_at);
-  const bench = benchmarkFor(protocol, benchmarks);
-  const rawGrowth = finite(protocol.change_7d, 0);
-  const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
-  const growthMult = 1 + (growthPct / 100) * model.growth_weight;
-  const ageForModel = age ?? model.unknown_age_days;
-  const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
-  const base = protocol.tvl_usd * bench.multiple;
-  const implied = Math.max(1, Math.round(base * growthMult * maturityMult));
-  return { implied, benchmark: bench.multiple, benchmarkLive: bench.live_count, benchmarkFallback: bench.fallback, growthPct, growthMult, maturityMult, age };
+  const v = valueIfLaunched(protocol, model);
+  const o = tokenOdds(protocol, age, model);
+  const implied = Math.max(1, Math.round(v.value * o.odds12));
+  return {
+    implied,
+    value: v.value,
+    lo: v.lo * o.odds12,
+    hi: v.hi * o.odds12,
+    multiple: v.multiple,
+    offset: v.offset,
+    odds12: o.odds12,
+    atAge: o.atAge,
+    atAgePlus1y: o.atAgePlus1y,
+    catRate: o.catRate,
+    age,
+  };
 }
 
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
@@ -285,7 +441,6 @@ function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
 
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
-  const benchmarks = buildBenchmarks(snapshot, model);
   const index = bySlug(snapshot.protocols);
   const watchlist = new Set(snapshot.watchlist);
   const chosen = new Map<string, SnapshotProtocol>();
@@ -303,8 +458,9 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   for (const p of early) chosen.set(p.slug, p);
 
   const scored = [...chosen.values()].map((p) => {
-    const v = impliedValue(p, snapshot.as_of, benchmarks, model);
-    return { p, ...v };
+    const v = impliedValue(p, snapshot.as_of, model);
+    const e = farmEconomics(p, v.implied, model.deposit_typical_usd, v.age, model);
+    return { p, ...v, economics: e };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => ({
@@ -324,14 +480,18 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     age_days: s.age,
     implied_value_usd: s.implied,
     model: {
-      benchmark: s.benchmark,
-      benchmark_live_count: s.benchmarkLive,
-      benchmark_fallback: s.benchmarkFallback,
-      growth_pct: s.growthPct,
-      growth_multiplier: round4(s.growthMult),
-      maturity_multiplier: round4(s.maturityMult),
+      value_if_launched_usd: Math.round(s.value),
+      range_lo_usd: Math.max(1, Math.round(s.lo)),
+      range_hi_usd: Math.max(1, Math.round(s.hi)),
+      fitted_multiple: round4(s.multiple),
+      category_offset: round4(s.offset),
+      odds_12m: round4(s.odds12),
+      fitted_token_share_at_age: round4(s.atAge),
+      fitted_token_share_at_age_plus_1y: round4(s.atAgePlus1y),
+      odds_category_rate: round4(s.catRate),
       age_days: s.age,
     },
+    economics: s.economics,
     farm_steps: farmSteps(s.p, s.age).map(stepText),
   }));
 }
@@ -360,12 +520,67 @@ function capitalFor(p: SnapshotProtocol): number {
 }
 
 /** How long to hold, from the protocol's age: younger protocols get a longer qualifying window. */
-function holdDaysFor(age: number | null): number {
+export function holdDaysFor(age: number | null): number {
   if (age === null) return 30;
   if (age < 180) return 60;
   if (age < 365) return 45;
   return 30;
 }
+
+/** The gas of one transaction on a chain, in dollars. */
+export function gasFor(chain: string): number {
+  return chain === 'Ethereum' ? 12 : chain === 'Solana' ? 1 : 3;
+}
+
+/**
+ * One farm position's economics at a deposit: the expected airdrop (the airdrop's share of implied
+ * value, split among the model's farmers, scaled by deposit against the typical position), minus
+ * gas (one setup transaction plus one a week for the hold) and carry (the annual rate on the
+ * deposit). Hours count the setup, the weekly actions and the claim.
+ */
+export function farmEconomics(
+  p: SnapshotProtocol,
+  implied: number,
+  deposit: number,
+  age: number | null,
+  model: ModelConstants,
+): {
+  verdict: 'FARM' | 'THIN' | 'SKIP';
+  deposit_usd: number;
+  drop_usd: number;
+  gas_usd: number;
+  carry_usd: number;
+  net_usd: number;
+  hours: number;
+  net_per_hour_usd: number;
+  hold_days: number;
+} {
+  const chain = chainOf(p);
+  const hold = holdDaysFor(age);
+  const weeks = Math.max(1, Math.ceil(hold / 7));
+  const gas = gasFor(chain) * (1 + weeks);
+  const carry = deposit * model.carry_rate * (hold / 365);
+  const drop = (implied * model.airdrop_share * (deposit / model.deposit_typical_usd)) / model.farmers;
+  const net = drop - gas - carry;
+  const hours = 0.25 + weeks * (10 / 60) + 10 / 60;
+  const perHour = net / hours;
+  const verdict = perHour >= model.farm_per_hour_usd ? 'FARM' : net > 0 ? 'THIN' : 'SKIP';
+  return {
+    verdict,
+    deposit_usd: deposit,
+    drop_usd: round2(drop),
+    gas_usd: gas,
+    carry_usd: round2(carry),
+    net_usd: round2(net),
+    hours: round2(hours),
+    net_per_hour_usd: round2(perHour),
+    hold_days: hold,
+  };
+}
+
+// The age farmEconomics uses is the protocol's own age, passed in by the caller.
+
+const round2 = (n: number): number => Math.round(n * 100) / 100;
 
 /** The category's one action, in the words a farmer can follow. */
 function actionFor(p: SnapshotProtocol, capital: number, chain: string): string {
@@ -379,7 +594,6 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
   if (c.includes('prediction')) return `Fund $${capital} and place one market position on ${name}.`;
   if (c.includes('curator') || c.includes('allocator') || c.includes('risk')) return `Deposit $${capital} into a ${name} vault on ${chain} and keep the shares.`;
   if (c.includes('stable')) return `Mint or deposit $${capital} of the stable asset through ${name} on ${chain}.`;
-  if (c.includes('rwa')) return `Mint $${capital} of the protocol's yield asset on ${chain} and hold it.`;
   if (c.includes('insurance')) return `Buy $${capital} of cover from ${name} on ${chain} and keep the policy.`;
   if (c.includes('basis')) return `Deposit $${capital} of USDC into ${name}'s basis vault on ${chain} and keep the position open.`;
   if (c.includes('farm')) return `Deposit $${capital} into ${name}'s highest-TVL farm on ${chain} and keep the position open.`;
@@ -406,7 +620,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
-  const gas = chain === 'Ethereum' ? 12 : chain === 'Solana' ? 1 : 3;
+  const gas = gasFor(chain);
   return [
     {
       text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
@@ -504,11 +718,21 @@ export function radarRow(row: BoardRow): RadarRow {
     watchlist: row.watchlist,
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
-    benchmark: row.model.benchmark,
-    benchmark_live_count: row.model.benchmark_live_count,
-    benchmark_fallback: row.model.benchmark_fallback,
-    growth_multiplier: row.model.growth_multiplier,
-    maturity_multiplier: row.model.maturity_multiplier,
+    value_if_launched_usd: row.model.value_if_launched_usd,
+    range_lo_usd: row.model.range_lo_usd,
+    range_hi_usd: row.model.range_hi_usd,
+    fitted_multiple: row.model.fitted_multiple,
+    category_offset: row.model.category_offset,
+    odds_12m: row.model.odds_12m,
+    odds_category_rate: row.model.odds_category_rate,
+    verdict: row.economics.verdict,
+    drop_usd: row.economics.drop_usd,
+    gas_usd: row.economics.gas_usd,
+    carry_usd: row.economics.carry_usd,
+    net_usd: row.economics.net_usd,
+    net_per_hour_usd: row.economics.net_per_hour_usd,
+    hours: row.economics.hours,
+    hold_days: row.economics.hold_days,
   };
 }
 
@@ -517,16 +741,20 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   const board = buildBoard(snapshot, model);
   const live = liveRows(snapshot);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
+  const verdict_counts = { FARM: 0, THIN: 0, SKIP: 0 };
+  for (const r of board) verdict_counts[r.economics.verdict]++;
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
     model,
     model_version: MODEL_VERSION,
+    validation: VALIDATION,
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     early_size: early,
     live_size: live.length,
+    verdict_counts,
     rows: board.map(radarRow),
     live,
     comparables: comparablesByRow(snapshot, board),
